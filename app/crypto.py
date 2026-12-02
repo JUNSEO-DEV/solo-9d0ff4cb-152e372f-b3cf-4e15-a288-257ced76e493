@@ -8,9 +8,12 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 
 def generate_key() -> bytes:
@@ -56,6 +59,41 @@ def rewrap(ciphertext: bytes, old_key: bytes, new_key: bytes,
     return new_ciphertext, plaintext
 
 
+# --------------------------------------------------------------------------- #
+# 交接包（离线交付）原语
+#
+# 交接包与库内归档是两套独立的密文：归档用库内 Fernet 密钥；交接包用
+# 交接口令经 PBKDF2-HMAC-SHA256 派生出的 Fernet 密钥。原库密钥不进入
+# 交接包，恢复机因此无需、也无法接触原库密钥。
+# --------------------------------------------------------------------------- #
+PASSPHRASE_KDF_ITERATIONS = 600_000
+PASSPHRASE_SALT_BYTES = 16
+
+
+def derive_passphrase_key(passphrase: str, salt: bytes,
+                          iterations: int = PASSPHRASE_KDF_ITERATIONS) -> bytes:
+    """把交接口令派生为 Fernet 密钥（PBKDF2-HMAC-SHA256）。"""
+    if not passphrase:
+        raise ValueError("交接口令不能为空")
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=iterations,
+    )
+    return base64.urlsafe_b64encode(
+        kdf.derive(passphrase.encode("utf-8")))
+
+
+def safe_member_filename(filename: str) -> str:
+    """恢复端写文件前再次校验成员文件名，拒绝路径穿越。"""
+    if not filename or "/" in filename or "\\" in filename:
+        raise ValueError(f"非法的归档文件名: {filename!r}")
+    if filename in (".", "..") or "\x00" in filename:
+        raise ValueError(f"非法的归档文件名: {filename!r}")
+    return filename
+
+
 __all__ = [
     "generate_key",
     "encrypt_blob",
@@ -63,5 +101,9 @@ __all__ = [
     "sha256_hex",
     "try_decrypt_and_verify",
     "rewrap",
+    "derive_passphrase_key",
+    "safe_member_filename",
     "InvalidToken",
+    "PASSPHRASE_KDF_ITERATIONS",
+    "PASSPHRASE_SALT_BYTES",
 ]

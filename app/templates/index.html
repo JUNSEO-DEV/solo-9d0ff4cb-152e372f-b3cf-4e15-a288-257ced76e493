@@ -73,9 +73,26 @@
   </section>
 
   <section class="card">
+    <h2>生成加密交接包</h2>
+    <p class="muted">勾选要交接的归档（在上方归档表「交接」列），输入交接口令。
+       制包时会逐份用各自当前密钥解密并核对原始 SHA-256；任一归档校验失败
+       就不提供交接包。交接包用口令派生的密钥加密，<b>不会包含原库密钥</b>，
+       可交给访问不了原库的恢复机。</p>
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap">
+      <input type="password" id="handoff-passphrase" autocomplete="new-password"
+             placeholder="交接口令（至少 8 位）"
+             style="padding:6px 10px; border:1px solid var(--line); border-radius:7px; min-width:260px">
+      <button class="primary" id="btn-handoff">生成并下载交接包</button>
+      <span class="muted">已勾选 <b id="handoff-count">0</b> 份</span>
+    </div>
+    <div class="error" id="handoff-error"></div>
+    <div class="okmsg" id="handoff-ok"></div>
+  </section>
+
+  <section class="card">
     <h2>归档（共 <span id="arch-count">0</span> 份）</h2>
     <table><thead><tr>
-      <th>归档</th><th>当前依赖密钥</th><th>本轮状态</th>
+      <th>交接</th><th>归档</th><th>当前依赖密钥</th><th>本轮状态</th>
       <th>暂停</th><th>故障模拟</th>
       <th>本轮改写正文密文字节</th><th>密文长度</th><th>操作</th>
     </tr></thead>
@@ -113,6 +130,14 @@ async function refresh() {
   renderKeys(state.keys);
   renderRound(state.active_round, state.archives);
   renderArchives(state.archives, state.active_round);
+  updateHandoffCount();
+}
+
+const handoffSelection = new Set();
+
+function updateHandoffCount() {
+  $("handoff-count").textContent = handoffSelection.size;
+  $("btn-handoff").disabled = handoffSelection.size === 0;
 }
 
 function renderKeys(keys) {
@@ -156,13 +181,18 @@ function renderRound(round, archives) {
 
 function renderArchives(archives, round) {
   $("arch-count").textContent = archives.length;
+  // 轮询会整体重绘表格；已不存在的归档从交接选择里剔除
+  const alive = new Set(archives.map(a => a.id));
+  for (const id of handoffSelection) if (!alive.has(id)) handoffSelection.delete(id);
   $("archives-body").innerHTML = archives.map(a => {
     const inRound = !!round && a.key_id !== round.new_key_id
                     && (a.status === "pending" || a.status === "failed"
                         || a.paused);
     const canPause = a.status !== "switched";
+    const checked = handoffSelection.has(a.id) ? "checked" : "";
     return `
     <tr>
+      <td><input type="checkbox" class="handoff-pick" data-id="${esc(a.id)}" ${checked}></td>
       <td><b>${esc(a.filename)}</b><br>
           <span class="muted small"><code>${esc(a.id)}</code></span></td>
       <td><code>${esc(a.key_id)}</code></td>
@@ -184,6 +214,16 @@ function renderArchives(archives, round) {
       </td>
     </tr>`;
   }).join("");
+  // 重绘后用选择集合恢复勾选状态（不受轮询刷新影响）
+  document.querySelectorAll(".handoff-pick").forEach(cb => {
+    cb.checked = handoffSelection.has(cb.dataset.id);
+    cb.onchange = () => {
+      if (cb.checked) handoffSelection.add(cb.dataset.id);
+      else handoffSelection.delete(cb.dataset.id);
+      updateHandoffCount();
+    };
+  });
+  updateHandoffCount();
 }
 
 window.retire = async (keyId) => {
@@ -220,6 +260,44 @@ $("btn-retry").onclick = async () => {
         flash("", `已把 ${r.requeued} 个失败包重新排队。`);
   } catch (e) { flash(e.message); }
   refresh();
+};
+
+$("btn-handoff").onclick = async () => {
+  $("handoff-error").textContent = "";
+  $("handoff-ok").textContent = "";
+  const passphrase = $("handoff-passphrase").value;
+  if (!handoffSelection.size) {
+    $("handoff-error").textContent = "请至少勾选一份归档";
+    return;
+  }
+  try {
+    const resp = await fetch("/api/handoff/build", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        archive_ids: [...handoffSelection],
+        passphrase: passphrase,
+      }),
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(data.error || ("HTTP " + resp.status));
+    }
+    const blob = await resp.blob();
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const m = cd.match(/filename="?([^";]+)"?/);
+    const name = m ? m[1] : "handoff.json";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    $("handoff-ok").textContent =
+      "交接包已生成并下载（" + handoffSelection.size + " 份归档）。";
+    $("handoff-passphrase").value = "";
+  } catch (e) {
+    $("handoff-error").textContent = e.message;
+  }
 };
 
 refresh();

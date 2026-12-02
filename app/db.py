@@ -183,6 +183,70 @@ def open_archive(archive_id: str) -> tuple[bytes, sqlite3.Row]:
     return plaintext, row
 
 
+def read_archives_for_handoff(archive_ids: list[str]) -> list[dict]:
+    """制包前逐份读取归档：用各自当前依赖的密钥解密并核对原始 SHA-256。
+
+    多条归档可能处于不同密钥（轮换中旧/新密钥并存，或历史上不同批次的
+    归档），因此逐行按 key_id 取密钥，而不是假定全库同一把密钥。
+    读取过程中轮换线程可能继续把别的归档切到新密钥，但本函数不使用
+    “全库只有一把密钥”的假设，所以逐行读到的组合仍然自洽；只读操作
+    不阻塞轮换与停用。
+
+    返回 [{"archive_id","filename","content_type","sha256","key_id",
+    "plaintext"}]；任一归档缺件、密钥不匹配或哈希不符立即抛错。
+    """
+    if not archive_ids:
+        raise LookupError("没有选择任何归档")
+    if len(set(archive_ids)) != len(archive_ids):
+        raise LookupError("归档选择中有重复项")
+
+    # 每行单独读取：ciphertext 与 key_id 在同一行、同一语句中返回，必然
+    # 自洽；轮换线程的每次切换也在单个事务里同时更新这两列。密钥材料在
+    # 同一个连接里随后取出（密钥只增不删，不会中途消失）。
+    with get_conn() as conn:
+        by_id: dict[str, sqlite3.Row] = {}
+        missing = []
+        for archive_id in archive_ids:
+            row = conn.execute(
+                "SELECT * FROM archives WHERE id=?", (archive_id,)
+            ).fetchone()
+            if row is None:
+                missing.append(archive_id)
+            else:
+                by_id[archive_id] = row
+        if missing:
+            raise LookupError("归档不存在: " + ", ".join(missing))
+        materials = {
+            r["key_id"]: r["material"].encode()
+            for r in conn.execute(
+                "SELECT key_id, material FROM keys").fetchall()
+        }
+
+    members = []
+    for archive_id in archive_ids:
+        row = by_id[archive_id]
+        material = materials.get(row["key_id"])
+        if material is None:
+            raise ValueError(f"归档 {row['filename']} 的密钥不存在")
+        try:
+            plaintext = try_decrypt_and_verify(
+                material, row["ciphertext"], row["plaintext_sha256"])
+        except InvalidToken:
+            raise ValueError(
+                f"归档 {row['filename']} 密文无法用当前密钥解开（可能已损坏）")
+        except ValueError as exc:
+            raise ValueError(f"归档 {row['filename']} 校验失败: {exc}")
+        members.append({
+            "archive_id": row["id"],
+            "filename": row["filename"],
+            "content_type": row["content_type"],
+            "sha256": row["plaintext_sha256"],
+            "key_id": row["key_id"],
+            "plaintext": plaintext,
+        })
+    return members
+
+
 # --------------------------------------------------------------------------- #
 # 轮换生命周期
 # --------------------------------------------------------------------------- #

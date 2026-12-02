@@ -1,8 +1,11 @@
 services:
-  key-rotation-demo:
+  # 原库操作入口：持有库内密文与密钥材料，负责轮换、停用与制包。
+  archive-vault:
     build: .
     image: key-rotation-demo:latest
-    container_name: key-rotation-demo
+    container_name: archive-vault
+    command: ["gunicorn", "-w", "1", "--threads", "8", "-b", "0.0.0.0:8000",
+              "--timeout", "120", "app.web:app"]
     ports:
       - "8000:8000"
     volumes:
@@ -12,4 +15,23 @@ services:
       ARCHIVE_DB_PATH: /data/archive.db
       ROTATION_TICK_SECONDS: "0.8"
       SEED_SAMPLES: "5"
+    restart: unless-stopped
+
+  # 恢复机操作入口：只接交接包与口令。刻意不挂载 ./data、不设置
+  # ARCHIVE_DB_PATH，也不共享原库数据卷，进程内没有读取原库的代码路径。
+  # 根文件系统只读 + /tmp 用 tmpfs，也是为了让恢复端没有地方落原库数据。
+  recovery-station:
+    build: .
+    image: key-rotation-demo:latest
+    container_name: recovery-station
+    command: ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:8001",
+              "--timeout", "120", "app.recovery:app"]
+    ports:
+      - "${RECOVERY_PORT:-8001}:8001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      RECOVERY_DOWNLOAD_TTL_SECONDS: "600"
+      RECOVERY_MAX_UPLOAD_BYTES: "67108864"
     restart: unless-stopped

@@ -12,6 +12,7 @@ from . import config, db
 
 log = logging.getLogger("rotation-worker")
 _started = threading.Event()
+_stop_event: threading.Event | None = None
 
 
 def _run(stop_event: threading.Event) -> None:

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交接包恢复台</title>
+<style>
+  :root { --line:#d9dee7; --bg:#f5f7fa; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system,"Segoe UI","PingFang SC",
+         "Microsoft YaHei",sans-serif; background:var(--bg); color:#1f2937; }
+  header { background:#0f3d2e; color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:19px; }
+  header p { margin:6px 0 0; color:#a7c4b8; font-size:13px; }
+  main { max-width:900px; margin:20px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px;
+          padding:16px 18px; margin-bottom:18px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  label { display:block; font-size:13px; color:#374151; margin:10px 0 4px; }
+  input[type=file], input[type=password] { width:100%; padding:8px 10px;
+    border:1px solid var(--line); border-radius:7px; font-size:13px; }
+  button { border:1px solid var(--line); background:#fff; border-radius:7px;
+           padding:7px 14px; font-size:13px; cursor:pointer; margin-top:14px; }
+  button.primary { background:var(--accent); border-color:var(--accent);
+                   color:#fff; font-weight:600; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .muted { color:#6b7280; font-size:12.5px; }
+  .error { color:#b91c1c; font-size:13px; min-height:18px; margin-top:12px;
+           white-space:pre-wrap; }
+  .okmsg { color:#047857; font-size:13px; min-height:18px; margin-top:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; margin-top:10px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:#6b7280; background:#f9fafb; }
+  code { background:#f3f4f6; padding:1px 5px; border-radius:4px; font-size:11.5px;
+         word-break:break-all; }
+  a.dl { display:inline-block; margin-top:12px; padding:9px 16px;
+          background:#047857; color:#fff; border-radius:7px;
+          text-decoration:none; font-weight:600; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>交接包恢复台</h1>
+  <p>本机只接触交接包与交接口令；不连接、也不持有原库密钥。
+     全部成员校验通过后才提供 ZIP 下载。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>解包</h2>
+    <form id="unpack-form">
+      <label for="package">交接包文件（.json）</label>
+      <input type="file" id="package" name="package"
+             accept=".json,application/json,application/octet-stream" required>
+      <label for="passphrase">交接口令</label>
+      <input type="password" id="passphrase" name="passphrase"
+             autocomplete="off" required>
+      <p class="muted">上传≤{{ max_upload_mb }} MB。口令错误、缺件或内容损坏时，
+         本页只报错，不会返回任何部分内容。</p>
+      <button type="submit" class="primary" id="btn-unpack">校验并解包</button>
+    </form>
+    <div class="error" id="unpack-error"></div>
+    <div class="okmsg" id="unpack-ok"></div>
+    <div id="result" style="display:none">
+      <table>
+        <thead><tr><th>原文件名</th><th>原始字节数</th><th>原始 SHA-256</th></tr></thead>
+        <tbody id="member-body"></tbody>
+      </table>
+      <a class="dl" id="zip-link" href="#">下载恢复 ZIP</a>
+      <div class="muted" id="zip-note"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>交付给恢复机的说明</h2>
+    <p class="muted" style="margin:0">
+      1. 值班员在原库网页勾选归档、输入交接口令，下载交接包；<br>
+      2. 交接包与口令走两路交接到本机（口令不要与交接包同路存放）；<br>
+      3. 在本页选中交接包、输入同一口令，全部成员校验通过后下载 ZIP；<br>
+      4. ZIP 内每份归档保留原文件名与原始字节，可直接与交接单上的
+         SHA-256 逐份核对。
+    </p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+$("unpack-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  $("unpack-error").textContent = "";
+  $("unpack-ok").textContent = "";
+  $("result").style.display = "none";
+  $("member-body").innerHTML = "";
+
+  const file = $("package").files[0];
+  const passphrase = $("passphrase").value;
+  if (!file) { $("unpack-error").textContent = "请选择交接包文件"; return; }
+
+  const form = new FormData();
+  form.append("package", file);
+  form.append("passphrase", passphrase);
+
+  $("btn-unpack").disabled = true;
+  try {
+    const resp = await fetch("/api/handoff/unpack", {method: "POST", body: form});
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+
+    renderMembers(data.verified_members);
+    $("zip-link").href = data.zip_download_url;
+    $("zip-note").textContent =
+      "ZIP 下载有效 " + data.expires_in_seconds + " 秒，且只能下载一次。";
+    $("result").style.display = "block";
+    $("unpack-ok").textContent =
+      "全部 " + data.verified_members.length +
+      " 份成员原始 SHA-256 校验通过，可下载 ZIP。";
+    $("passphrase").value = "";
+  } catch (e) {
+    $("unpack-error").textContent = "解包失败：" + e.message;
+  } finally {
+    $("btn-unpack").disabled = false;
+  }
+};
+
+function renderMembers(members) {
+  $("member-body").innerHTML = members.map(m => `
+    <tr>
+      <td><b>${esc(m.filename)}</b></td>
+      <td>${Number(m.size).toLocaleString()}</td>
+      <td><code>${esc(m.sha256)}</code></td>
+    </tr>`).join("");
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+$("zip-link").onclick = () => {
+  setTimeout(() => {
+    $("zip-note").textContent = "下载链接已使用，如需再次下载请重新解包。";
+    $("zip-link").href = "#";
+    $("result").style.display = "none";
+  }, 0);
+};
+</script>
+</body>
+</html>
